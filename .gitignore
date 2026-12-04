@@ -8,3 +8,5 @@ test9
 test10
 *.pkl
 *.bin
+build/
+*.egg-info/
