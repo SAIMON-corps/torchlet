@@ -1,0 +1,10 @@
+*.so
+*.o
+dist/
+*.tar.gz
+__pycache__/
+*.pyc
+test9
+test10
+*.pkl
+*.bin
