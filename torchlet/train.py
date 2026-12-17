@@ -132,6 +132,7 @@ def fit(model, data, steps, B, T, lr=3e-3, lr_min=None, warmup=0, clip=1.0, weig
                             rng=rng.getstate(), crng=K.get_rng_state(), growth=list(model.__dict__.get("_growth", [])),
                             meta=meta or {})
 
+    info["val"], info["best"] = vals, best  # live: on_step can read them
     stopped = False
     for step in range(start, steps):
         opt.zero_grad()
@@ -162,15 +163,18 @@ def fit(model, data, steps, B, T, lr=3e-3, lr_min=None, warmup=0, clip=1.0, weig
         sch.step()
         losses.append(total)
         done = step + 1
+        info["step"], info["tokens"] = done, tokens
         if log_every and (step % log_every == 0 or step == steps - 1):
             print("step %d/%d  loss %.4f  lr %.2e  %.1fs" % (step, steps, losses[-1], opt.lr, time.time() - t0))
         if val_data is not None and val_every and (done % val_every == 0 or done == steps):
             v = evaluate(model, val_data, B, T, val_batches, train_after=True)
             vals.append((done, v))
             print("step %d  held-out loss %.4f" % (done, v))
-            if best_path and v < best:
+            if v < best:
                 best = v
-                save(model, best_path)
+                info["best"] = best
+                if best_path:
+                    save(model, best_path)
         if save_path and save_every and done % save_every == 0:
             save(model, save_path)
         timed_out = max_minutes is not None and (time.time() - t0) / 60.0 >= max_minutes
