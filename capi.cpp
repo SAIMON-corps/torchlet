@@ -1,10 +1,15 @@
 // C API over torchlet for ctypes.
 // Build with: sh build.sh   (see build.sh for the flags)
 #include <string>
+#include <sstream>
 #include "layers.hpp"
 #include "ops2.hpp"
 #include "flash.hpp"
 #include "optim.hpp"
+#include "extra.hpp"
+#include "quant.hpp"
+#include "moe.hpp"
+#include "ops3.hpp"
 using namespace mt;
 
 typedef Tensor* H;
@@ -24,15 +29,33 @@ extern "C" {
 
 const char* mt_last_error() { return g_err.c_str(); }
 void mt_manual_seed(unsigned s) { g_rng.seed(s); global_rng().seed(s); }
+// random-number state (initial weights, noise, dropout) as text, so a resumed run continues the same stream
+long mt_rng_state(char* out, long cap) {
+    std::ostringstream a; a << g_rng << ' ' << global_rng();
+    std::string t = a.str();
+    if (out && (long)t.size() <= cap) std::memcpy(out, t.data(), t.size());
+    return (long)t.size();
+}
+int mt_rng_set_state(const char* in, long n) {
+    try {
+        std::istringstream a(std::string(in, (size_t)n));
+        std::mt19937 x, y;
+        if (!(a >> x >> y)) { g_err = "bad rng state"; return -1; }
+        g_rng = x; global_rng() = y;
+        return 0;
+    } catch (std::exception& e) { g_err = e.what(); return -1; }
+}
 void mt_set_num_threads(int n) { set_num_threads(n); }
 int mt_get_num_threads() { return num_threads(); }
+void mt_set_spin_us(int us) { spin_us().store(us < 0 ? 0 : us); }
+int mt_get_spin_us() { return spin_us().load(); }
 void mt_set_gemm_variant(int v) { gemm_variant() = v == 1 ? 1 : 0; }
 int mt_get_gemm_variant() { return gemm_variant(); }
 void mt_set_cache_mb(int mb) { set_cache_limit_mb(mb); }
 void mt_release_cache() { release_cache(); }
 long mt_cache_bytes() { return (long)BufCache::get().cached_bytes(); }
 int mt_hardware_threads() { return (int)std::thread::hardware_concurrency(); }
-const char* mt_version() { return "torchlet 0.6"; }
+const char* mt_version() { return "torchlet 0.7"; }
 
 H mt_from_data(const float* d, const int* s, int nd, int rg) {
     TRY(wrap(from_ptr(d, shp(s, nd), rg != 0)))
@@ -150,12 +173,194 @@ float mt_clip_grad_norm(H* ps, int n, float mx) {
     return norm;
 }
 
+// v0.7 ops
+void mt_set_grad_enabled(int on) { grad_enabled() = on != 0; }
+int mt_get_grad_enabled() { return grad_enabled() ? 1 : 0; }
+H mt_cat(H* xs, int n, int dim) { TRY(wrap(cat(plist(xs, n), dim))) }
+H mt_index_select(H a, int dim, const int* ids, int n) { TRY(wrap(index_select(*a, dim, std::vector<int>(ids, ids + n)))) }
+H mt_topk(H a, int k, int dim, int largest, int* out_idx) {
+    try {
+        std::vector<int> idx;
+        auto o = topk(*a, k, dim, largest != 0, idx);
+        std::copy(idx.begin(), idx.end(), out_idx);
+        return wrap(o);
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+int mt_argmax(H a, int dim, int* out) {
+    try {
+        std::vector<int> r;
+        argmax(*a, dim, r);
+        std::copy(r.begin(), r.end(), out);
+        return 0;
+    } catch (std::exception& e) { g_err = e.what(); return -1; }
+}
+
+// sampling for generation: one token per row of a (B, V) logits tensor. u[b] is a uniform(0,1) number
+// drawn by Python (so seeds stay reproducible). temperature <= 0 is greedy (first maximum wins).
+int mt_sample(H a, float temperature, int top_k, float top_p, const float* u, int* out) {
+    try {
+        Impl& t = **a;
+        if (t.shape.size() != 2) throw std::runtime_error("sample: logits must be (B, V)");
+        int B = t.shape[0], V = t.shape[1];
+        std::vector<float> w((size_t)V), tmp;
+        std::vector<int> order;
+        for (int b = 0; b < B; ++b) {
+            const float* l = t.data.data() + (size_t)b * V;
+            if (temperature <= 0.f) {
+                int best = 0;
+                for (int i = 1; i < V; ++i) if (l[i] > l[best]) best = i;
+                out[b] = best;
+                continue;
+            }
+            float inv = 1.f / temperature, mx = -3.4e38f;
+            for (int i = 0; i < V; ++i) { w[i] = l[i] * inv; mx = std::max(mx, w[i]); }
+            if (top_k > 0 && top_k < V) {
+                tmp.assign(w.begin(), w.end());
+                std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(), std::greater<float>());
+                float cut = tmp[top_k - 1];
+                for (int i = 0; i < V; ++i) if (w[i] < cut) w[i] = -3.4e38f;
+            }
+            double total = 0;
+            for (int i = 0; i < V; ++i) { w[i] = w[i] <= -3.0e38f ? 0.f : std::exp(w[i] - mx); total += w[i]; }
+            if (top_p > 0.f && top_p < 1.f) {
+                order.clear();
+                for (int i = 0; i < V; ++i) if (w[i] > 0.f) order.push_back(i);
+                std::sort(order.begin(), order.end(), [&](int x, int y) { return w[x] > w[y] || (w[x] == w[y] && x < y); });
+                double acc = 0; size_t keep = order.size();
+                for (size_t j = 0; j < order.size(); ++j) { acc += w[order[j]] / total; if (acc >= top_p) { keep = j + 1; break; } }
+                for (size_t j = keep; j < order.size(); ++j) w[order[j]] = 0.f;
+                total = 0;
+                for (int i = 0; i < V; ++i) total += w[i];
+            }
+            double r = (double)u[b] * total, acc = 0;
+            int pick = -1;
+            for (int i = 0; i < V; ++i) { if (w[i] <= 0.f) continue; acc += w[i]; pick = i; if (acc > r) break; }
+            out[b] = pick < 0 ? 0 : pick;
+        }
+        return 0;
+    } catch (std::exception& e) { g_err = e.what(); return -1; }
+}
+H mt_conv2d(H x, H w, H b, int stride, int pad) { TRY(wrap(conv2d(*x, *w, *b, stride, pad))) }
+H mt_pool2d(H x, int k, int stride, int pad, int is_max) { TRY(wrap(pool2d(*x, k, stride, pad, is_max != 0))) }
+H mt_batchnorm(H x, H g, H b, H rm, H rv, int training, float momentum, float eps) {
+    TRY(wrap(batchnorm(*x, *g, *b, *rm, *rv, training != 0, momentum, eps)))
+}
+
+// optimizer state (moments + step counter) as one byte blob
+long mt_opt_state_size(Opt* o) {
+    long n = 0;
+    for (auto& b : o->o->blobs()) n += (long)b.second;
+    return n;
+}
+void mt_opt_state_get(Opt* o, char* out) {
+    for (auto& b : o->o->blobs()) { if (b.second) std::memcpy(out, b.first, b.second); out += b.second; }
+}
+int mt_opt_state_set(Opt* o, const char* in, long n) {
+    if (n != mt_opt_state_size(o)) { g_err = "optimizer state size mismatch"; return -1; }
+    for (auto& b : o->o->blobs()) { if (b.second) std::memcpy(b.first, in, b.second); in += b.second; }
+    return 0;
+}
+
+// Mixture of Experts
+H mt_moe_weights(H logits, const int* chosen, const int* kept, int k, int sigmoid_mode) {
+    try {
+        size_t n = (size_t)(*logits)->shape.at(0) * k;
+        return wrap(moe_weights(*logits, std::vector<int>(chosen, chosen + n), std::vector<int>(kept, kept + n), k, sigmoid_mode != 0));
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+H mt_logsumexp(H x) { TRY(wrap(logsumexp(*x))) }
+H mt_moe_combine(H* ys, int E, H w, const int* ids, int C) {
+    try {
+        std::vector<Tensor> v;
+        for (int e = 0; e < E; e++) v.push_back(ys[e] ? *ys[e] : Tensor());
+        size_t n = (size_t)(*w)->shape.at(0) * (*w)->shape.at(1);
+        return wrap(moe_combine(v, *w, std::vector<int>(ids, ids + n), C));
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+H mt_moe_ffn(H x, H w, const int* ids, H* p, int E) {
+    try {
+        auto get = [&](int i) { return p[i] ? *p[i] : Tensor(); };
+        std::vector<ExpertW> ex(E);
+        for (int e = 0; e < E; e++) ex[e] = {get(6 * e), get(6 * e + 1), get(6 * e + 2), get(6 * e + 3), get(6 * e + 4), get(6 * e + 5)};
+        size_t n = (size_t)(*w)->shape.at(0) * (*w)->shape.at(1);
+        return wrap(moe_ffn(*x, *w, std::vector<int>(ids, ids + n), ex));
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+
+// quantized matrices (N outputs, K inputs)
+typedef std::shared_ptr<QMat>* Q;
+Q mt_q_create(H w, int kind, int group, int transpose_in) {
+    try {
+        const Tensor& t = *w;
+        if (t->shape.size() != 2) throw std::runtime_error("quantize: need a 2D weight");
+        int R = t->shape[0], C = t->shape[1];
+        auto q = std::make_shared<QMat>();
+        if (transpose_in) {
+            std::vector<float> tr((size_t)R * C);
+            for (int i = 0; i < R; i++) for (int j = 0; j < C; j++) tr[(size_t)j * R + i] = t->data[(size_t)i * C + j];
+            q->setup(C, R, kind, group);
+            q->encode(tr.data());
+        } else {
+            q->setup(R, C, kind, group);
+            q->encode(t->data.data());
+        }
+        return new std::shared_ptr<QMat>(q);
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+void mt_q_free(Q q) { delete q; }
+long mt_q_bytes(Q q) { return (long)(*q)->bytes(); }
+void mt_q_export(Q q, char* out) {
+    QMat& m = **q;
+    std::memcpy(out, m.codes.data(), m.codes.size()); out += m.codes.size();
+    if (!m.scale.empty()) std::memcpy(out, m.scale.data(), m.scale.size() * 4);
+    out += m.scale.size() * 4;
+    if (!m.off.empty()) std::memcpy(out, m.off.data(), m.off.size() * 4);
+}
+int mt_q_import(Q q, const char* in, long n) {
+    QMat& m = **q;
+    if (n != (long)m.bytes()) { g_err = "quantized weight size mismatch (different shape or format)"; return -1; }
+    std::memcpy(m.codes.data(), in, m.codes.size()); in += m.codes.size();
+    if (!m.scale.empty()) std::memcpy(m.scale.data(), in, m.scale.size() * 4);
+    in += m.scale.size() * 4;
+    if (!m.off.empty()) std::memcpy(m.off.data(), in, m.off.size() * 4);
+    return 0;
+}
+H mt_q_linear(H x, Q q) { TRY(wrap(qlinear(*x, *q))) }
+H mt_q_embed(Q q, const int* ids, int n) { TRY(wrap(qembed(*q, std::vector<int>(ids, ids + n)))) }
+H mt_q_dense(Q q) {
+    try {
+        QMat& m = **q;
+        auto o = make_raw({m.N, m.K}, false);
+        for (int i = 0; i < m.N; i++) m.decode_row(i, o->data.data() + (size_t)i * m.K);
+        return wrap(o);
+    } catch (std::exception& e) { g_err = e.what(); return nullptr; }
+}
+
 // KV cache for generation
 KVCache* mt_kv_new(int B, int maxT, int C) { try { return new KVCache(B, maxT, C); } catch (std::exception& e) { g_err = e.what(); return nullptr; } }
 void mt_kv_free(KVCache* c) { delete c; }
 void mt_kv_reset(KVCache* c) { c->len = 0; }
 int mt_kv_len(KVCache* c) { return c->len; }
+long mt_kv_bytes(KVCache* c) { return (long)c->bytes(); }
 int mt_kv_append(KVCache* c, H k, H v, int n) { TRYI(kv_append(*c, *k, *v, n)) }
-H mt_attention_cached(H q, KVCache* c, int H_, int n) { TRY(wrap(attention_cached(*q, *c, H_, n))) }
+H mt_attention_cached(H q, KVCache* c, int H_, int n, const int* starts, int ns) {
+    TRY(wrap(attention_cached(*q, *c, H_, n, std::vector<int>(starts, starts + ns))))
+}
+
+
+// ---- more tensor ops (ops3.hpp) ----
+H mt_unary(H x, int op, float p1, float p2) { TRY(wrap(unary_op(*x, op, p1, p2))) }
+H mt_binary(H a, H b, int op) { TRY(wrap(binary_op(*a, *b, op))) }
+H mt_where(H c, H a, H b) { TRY(wrap(where(*c, *a, *b))) }
+H mt_permute(H x, const int* dims, int n) { TRY(wrap(permute(*x, shp(dims, n)))) }
+H mt_expand(H x, const int* s, int n) { TRY(wrap(expand(*x, shp(s, n)))) }
+H mt_tri_mask(int n, int m, int diag, int upper) { TRY(wrap(tri_mask(n, m, diag, upper != 0))) }
+H mt_gather(H x, int dim, H idx) { TRY(wrap(gather(*x, dim, *idx))) }
+H mt_scatter(H x, int dim, H idx, H src, int add) { TRY(wrap(scatter(*x, dim, *idx, *src, add != 0))) }
+H mt_extreme(H x, int dim, int is_max, int* arg) { TRY(wrap(reduce_extreme(*x, dim, is_max != 0, arg))) }
+int mt_argsort(H x, int dim, int desc, int* out) { TRYI(argsort_dim(*x, dim, desc != 0, out)) }
+H mt_cumsum(H x, int dim) { TRY(wrap(cumsum(*x, dim))) }
+H mt_prod_dim(H x, int dim) { TRY(wrap(prod_dim(*x, dim))) }
+H mt_log_softmax(H x) { TRY(wrap(log_softmax(*x))) }
 
 }  // extern "C"

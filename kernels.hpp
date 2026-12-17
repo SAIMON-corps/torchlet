@@ -5,14 +5,13 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
+#include "simd.hpp"
 
 namespace mt {
 
@@ -20,6 +19,23 @@ namespace mt {
 // Persistent thread pool: workers are created once and sleep between jobs, so a parallel
 // call costs a wake-up (tens of microseconds) instead of spawning threads every time.
 // ---------------------------------------------------------------------------------------
+// How long an idle thread keeps polling before it sleeps. Waking a sleeping thread on a phone costs
+// about as much as a small matmul; polling costs a little battery. 0 = sleep at once.
+inline std::atomic<int>& spin_us() { static std::atomic<int> v{200}; return v; }
+
+template <class Pred>
+inline bool spin_until(Pred&& ready, int us) {
+    if (us <= 0) return ready();
+    auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+    for (;;) {
+        for (int i = 0; i < 32; i++) {
+            if (ready()) return true;
+            std::this_thread::yield();
+        }
+        if (std::chrono::steady_clock::now() >= end) return ready();
+    }
+}
+
 class Pool {
     struct Job {
         std::function<void(int)> fn;
@@ -32,8 +48,8 @@ class Pool {
     std::mutex m_, run_m_;
     std::condition_variable cv_;
     std::shared_ptr<Job> cur_;
-    uint64_t epoch_ = 0;
-    bool stop_ = false;
+    std::atomic<uint64_t> epoch_{0};
+    std::atomic<bool> stop_{false};
     int nthreads_ = 1;
 
     static bool& in_pool() { static thread_local bool v = false; return v; }
@@ -54,15 +70,20 @@ class Pool {
         uint64_t seen = 0;
         for (;;) {
             std::shared_ptr<Job> job;
+            spin_until([&] { return stop_.load() || epoch_.load() != seen; }, spin_budget());
             {
                 std::unique_lock<std::mutex> lk(m_);
                 cv_.wait(lk, [&] { return stop_ || epoch_ != seen; });
                 if (stop_) return;
-                seen = epoch_;
+                seen = epoch_.load();
                 job = cur_;
             }
             if (job) work(*job);
         }
+    }
+    int spin_budget() const {  // never spin with more threads than cores
+        unsigned hc = std::thread::hardware_concurrency();
+        return (unsigned)nthreads_ <= hc ? spin_us().load(std::memory_order_relaxed) : 0;
     }
     void start(int n) {
         nthreads_ = std::max(1, n);
@@ -110,6 +131,7 @@ class Pool {
         flag = true;  // nested parallel calls from inside a chunk run serially
         work(*job);
         flag = old;
+        if (spin_until([&] { return job->done.load() == job->total; }, spin_budget())) return;
         std::unique_lock<std::mutex> lk(job->m);
         job->cv.wait(lk, [&] { return job->done.load() == job->total; });
     }
@@ -169,57 +191,13 @@ MT_FN_ATTR inline float fast_exp(float x) {
     return x < -87.3f ? 0.f : y;
 }
 
-// ---------------------------------------------------------------------------------------
-// small vector kernels
-// ---------------------------------------------------------------------------------------
-inline void axpy1(float* c, const float* b, float a, int n) {
-    int j = 0;
-#if defined(__ARM_NEON)
-    float32x4_t v = vdupq_n_f32(a);
-    for (; j + 4 <= n; j += 4) vst1q_f32(c + j, vmlaq_f32(vld1q_f32(c + j), vld1q_f32(b + j), v));
-#endif
-    for (; j < n; j++) c[j] += a * b[j];
+// y[i] = exp(x[i]); y may be the same array as x
+inline void vexp(float* y, const float* x, int n) {
+    for (int i = vexp_simd(y, x, n); i < n; i++) y[i] = fast_exp(x[i]);
 }
 
-inline void axpy4(float* c0, float* c1, float* c2, float* c3, const float* b,
-                  float a0, float a1, float a2, float a3, int n) {
-    int j = 0;
-#if defined(__ARM_NEON)
-    float32x4_t v0 = vdupq_n_f32(a0), v1 = vdupq_n_f32(a1), v2 = vdupq_n_f32(a2), v3 = vdupq_n_f32(a3);
-    for (; j + 4 <= n; j += 4) {
-        float32x4_t bv = vld1q_f32(b + j);
-        vst1q_f32(c0 + j, vmlaq_f32(vld1q_f32(c0 + j), bv, v0));
-        vst1q_f32(c1 + j, vmlaq_f32(vld1q_f32(c1 + j), bv, v1));
-        vst1q_f32(c2 + j, vmlaq_f32(vld1q_f32(c2 + j), bv, v2));
-        vst1q_f32(c3 + j, vmlaq_f32(vld1q_f32(c3 + j), bv, v3));
-    }
-#endif
-    for (; j < n; j++) {
-        float bv = b[j];
-        c0[j] += a0 * bv; c1[j] += a1 * bv; c2[j] += a2 * bv; c3[j] += a3 * bv;
-    }
-}
-
-inline float dot(const float* a, const float* b, int n) {
-    int j = 0;
-    float s = 0.f;
-#if defined(__ARM_NEON)
-    float32x4_t acc0 = vdupq_n_f32(0.f), acc1 = vdupq_n_f32(0.f);
-    for (; j + 8 <= n; j += 8) {
-        acc0 = vmlaq_f32(acc0, vld1q_f32(a + j), vld1q_f32(b + j));
-        acc1 = vmlaq_f32(acc1, vld1q_f32(a + j + 4), vld1q_f32(b + j + 4));
-    }
-    float t[4];
-    vst1q_f32(t, vaddq_f32(acc0, acc1));
-    s = t[0] + t[1] + t[2] + t[3];
-#else
-    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-    for (; j + 4 <= n; j += 4) { s0 += a[j] * b[j]; s1 += a[j+1] * b[j+1]; s2 += a[j+2] * b[j+2]; s3 += a[j+3] * b[j+3]; }
-    s = (s0 + s1) + (s2 + s3);
-#endif
-    for (; j < n; j++) s += a[j] * b[j];
-    return s;
-}
+// relative cost of one exp-based element, used to decide when threads pay off
+constexpr long EXP_COST = 32;
 
 // ---------------------------------------------------------------------------------------
 // GEMM: C(M,N) += A(M,K) * B(K,N) with arbitrary strides, so one kernel serves forward and
@@ -227,36 +205,6 @@ inline float dot(const float* a, const float* b, int n) {
 // (contiguous, cache-sized blocks), then a 4x8 register-tile micro-kernel keeps the whole
 // output tile in registers across the K loop (no C load/store per step).
 // ---------------------------------------------------------------------------------------
-inline void ukernel(int kb, const float* a, const float* b, float* c) {
-#if defined(__ARM_NEON)
-    float32x4_t c00 = vdupq_n_f32(0.f), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00, c30 = c00, c31 = c00;
-    for (int k = 0; k < kb; k++) {
-        float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4);
-        c00 = vmlaq_n_f32(c00, b0, a[0]); c01 = vmlaq_n_f32(c01, b1, a[0]);
-        c10 = vmlaq_n_f32(c10, b0, a[1]); c11 = vmlaq_n_f32(c11, b1, a[1]);
-        c20 = vmlaq_n_f32(c20, b0, a[2]); c21 = vmlaq_n_f32(c21, b1, a[2]);
-        c30 = vmlaq_n_f32(c30, b0, a[3]); c31 = vmlaq_n_f32(c31, b1, a[3]);
-        a += 4;
-        b += 8;
-    }
-    vst1q_f32(c, c00);      vst1q_f32(c + 4, c01);
-    vst1q_f32(c + 8, c10);  vst1q_f32(c + 12, c11);
-    vst1q_f32(c + 16, c20); vst1q_f32(c + 20, c21);
-    vst1q_f32(c + 24, c30); vst1q_f32(c + 28, c31);
-#else
-    float acc[32] = {0.f};
-    for (int k = 0; k < kb; k++) {
-        for (int i = 0; i < 4; i++) {
-            float ai = a[i];
-            for (int j = 0; j < 8; j++) acc[i * 8 + j] += ai * b[j];
-        }
-        a += 4;
-        b += 8;
-    }
-    std::memcpy(c, acc, sizeof(acc));
-#endif
-}
-
 inline void gemm_range(const float* A, long ars, long acs, const float* B, long brs, long bcs,
                        float* C, long ldc, int i0, int i1, int j0, int j1, int K) {
     constexpr int MR = 4, NR = 8, KC = 128, MC = 64, NC = 256;
@@ -369,14 +317,39 @@ inline void gemm_tn_axpy(const float* A, const float* G, float* dB, int M, int K
 // 0 = packed 4x8 micro-kernel (default), 1 = row-blocked axpy. tune.py picks the faster one per device.
 inline int& gemm_variant() { static int v = 0; return v; }
 
+// Few rows (decoding one token at a time): packing the weights costs as much as multiplying with them,
+// so stream the weight rows directly. Same sums, in the same order per output, as the packed kernel's
+// plain accumulation, split over columns so threads never share an output.
+constexpr int SMALL_M = 4;
+inline void gemm_nn_small(const float* A, const float* B, float* C, int M, int K, int N) {
+    parallel_for(N, (long)M * K * N, [&](int j0, int j1) {
+        for (int j = j0; j < j1; j += 256) {
+            int nb = std::min(256, j1 - j);
+            for (int m = 0; m < M; m++) {
+                float* c = C + (long)m * N + j;
+                const float* a = A + (long)m * K;
+                for (int k = 0; k < K; k++) axpy1(c, B + (long)k * N + j, a[k], nb);
+            }
+        }
+    }, 64);
+}
+inline void gemm_nt_small(const float* G, const float* B, float* dA, int M, int K, int N) {
+    parallel_for(K, (long)M * K * N, [&](int k0, int k1) {
+        for (int k = k0; k < k1; k++)
+            for (int m = 0; m < M; m++) dA[(long)m * K + k] += dot(G + (long)m * N, B + (long)k * N, N);
+    }, 16);
+}
+
 // C(M,N) += A(M,K) * B(K,N)
 inline void gemm_nn(const float* A, const float* B, float* C, int M, int K, int N) {
-    if (gemm_variant() == 1) gemm_nn_axpy(A, B, C, M, K, N);
+    if (M <= SMALL_M && N >= 16) gemm_nn_small(A, B, C, M, K, N);
+    else if (gemm_variant() == 1) gemm_nn_axpy(A, B, C, M, K, N);
     else gemm_general(A, K, 1, B, N, 1, C, N, M, N, K);
 }
 // dA(M,K) += G(M,N) * B(K,N)^T
 inline void gemm_nt(const float* G, const float* B, float* dA, int M, int K, int N) {
-    if (gemm_variant() == 1) gemm_nt_axpy(G, B, dA, M, K, N);
+    if (M <= SMALL_M && N >= 16) gemm_nt_small(G, B, dA, M, K, N);
+    else if (gemm_variant() == 1) gemm_nt_axpy(G, B, dA, M, K, N);
     else gemm_general(G, N, 1, B, 1, N, dA, K, M, K, N);
 }
 // dB(K,N) += A(M,K)^T * G(M,N)

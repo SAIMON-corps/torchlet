@@ -30,6 +30,13 @@ class Scheduler:
     def get_lr(self):
         return self.opt.lr
 
+    def state_dict(self):
+        return {"t": self.t, "base_lr": self.base_lr}
+
+    def load_state_dict(self, st):
+        self.t, self.base_lr = st["t"], st["base_lr"]
+        self.opt.lr = self.lr_at(self.t)
+
 
 class Constant(Scheduler):
     pass
@@ -142,6 +149,12 @@ class ReduceOnPlateau:
         self.opt, self.factor, self.patience, self.min_lr, self.mode, self.thr = opt, factor, patience, min_lr, mode, threshold
         self.best = None
         self.bad = 0
+
+    def state_dict(self):
+        return {"best": self.best, "bad": self.bad, "lr": self.opt.lr}
+
+    def load_state_dict(self, st):
+        self.best, self.bad, self.opt.lr = st["best"], st["bad"], st["lr"]
 
     def step(self, metric):
         better = self.best is None or (metric < self.best - self.thr if self.mode == "min" else metric > self.best + self.thr)

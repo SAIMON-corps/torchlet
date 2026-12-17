@@ -23,6 +23,9 @@ struct Impl {
     size_t numel() const { return data.size(); }
 };
 
+// no_grad support: while false, op results do not record a graph
+inline bool& grad_enabled() { static thread_local bool v = true; return v; }
+
 // leaf tensor; parameters (rg=true) get their gradient buffer up front
 inline Tensor make(const std::vector<int>& shape, bool rg = false) {
     auto t = std::make_shared<Impl>();
@@ -65,7 +68,7 @@ inline Tensor out_like(const std::vector<int>& shape, std::initializer_list<Tens
     bool rg = false;
     for (auto& p : ps) rg = rg || p->requires_grad;
     auto o = make(shape, false);
-    if (rg) {
+    if (rg && grad_enabled()) {
         o->requires_grad = true;
         o->parents.assign(ps.begin(), ps.end());
     }
@@ -77,7 +80,7 @@ inline Tensor out_like_raw(const std::vector<int>& shape, std::initializer_list<
     bool rg = false;
     for (auto& p : ps) rg = rg || p->requires_grad;
     auto o = make_raw(shape, false);
-    if (rg) {
+    if (rg && grad_enabled()) {
         o->requires_grad = true;
         o->parents.assign(ps.begin(), ps.end());
     }
@@ -254,13 +257,49 @@ inline Tensor unary(const Tensor& a, F f, DF df) {
     return o;
 }
 
+// unary ops built on exp: forward(x, y, n) and backward(x, grad_out, grad_in, n) work on blocks of <= 256
+template <class Fwd, class Bwd>
+inline Tensor exp_unary(const Tensor& a, Fwd fwd, Bwd bwd) {
+    auto o = out_like_raw(a->shape, {a});
+    int n = (int)o->numel();
+    {
+        const float* x = a->data.data();
+        float* y = o->data.data();
+        parallel_for(n, (long)n * EXP_COST, [&](int b, int e) {
+            for (int i = b; i < e; i += 256) fwd(x + i, y + i, std::min(256, e - i));
+        }, 256);
+    }
+    if (o->requires_grad) {
+        Impl* op = o.get();
+        o->backward_fn = [a, op, bwd, n]() {
+            const float* x = a->data.data();
+            const float* g = op->grad.data();
+            float* ag = a->grad.data();
+            parallel_for(n, (long)n * EXP_COST, [&](int b, int e) {
+                for (int i = b; i < e; i += 256) bwd(x + i, g + i, ag + i, std::min(256, e - i));
+            }, 256);
+        };
+    }
+    return o;
+}
+inline void vsigmoid(float* s, const float* x, int n) {
+    for (int i = 0; i < n; i++) s[i] = -x[i];
+    vexp(s, s, n);
+    for (int i = 0; i < n; i++) s[i] = 1.f / (1.f + s[i]);
+}
+
 inline Tensor neg(const Tensor& a)  { return unary(a, [](float x) { return -x; }, [](float, float) { return -1.f; }); }
 inline Tensor exp(const Tensor& a)  { return unary(a, [](float x) { return std::exp(x); }, [](float, float y) { return y; }); }
 inline Tensor log(const Tensor& a)  { return unary(a, [](float x) { return std::log(x); }, [](float x, float) { return 1.f / x; }); }
 inline Tensor tanh(const Tensor& a) { return unary(a, [](float x) { return std::tanh(x); }, [](float, float y) { return 1.f - y * y; }); }
 inline Tensor relu(const Tensor& a) { return unary(a, [](float x) { return x > 0.f ? x : 0.f; }, [](float x, float) { return x > 0.f ? 1.f : 0.f; }); }
 inline Tensor sigmoid(const Tensor& a) {
-    return unary(a, [](float x) { return 1.f / (1.f + fast_exp(-x)); }, [](float, float y) { return y * (1.f - y); });
+    return exp_unary(a, [](const float* x, float* y, int n) { vsigmoid(y, x, n); },
+        [](const float* x, const float* g, float* d, int n) {
+            float s[256];
+            vsigmoid(s, x, n);
+            for (int i = 0; i < n; i++) d[i] += g[i] * s[i] * (1.f - s[i]);
+        });
 }
 
 // ---------- reductions ----------
@@ -316,12 +355,13 @@ inline Tensor softmax(const Tensor& a) {
     {
         const float* X = a->data.data();
         float* Y = o->data.data();
-        parallel_for(rows, (long)rows * n * 8, [&](int r0, int r1) {
+        parallel_for(rows, (long)rows * n * EXP_COST, [&](int r0, int r1) {
             for (int r = r0; r < r1; r++) {
                 const float* x = X + (size_t)r * n;
                 float* y = Y + (size_t)r * n;
                 float mx = *std::max_element(x, x + n), s = 0.f;
-                for (int i = 0; i < n; i++) y[i] = fast_exp(x[i] - mx);
+                for (int i = 0; i < n; i++) y[i] = x[i] - mx;
+                vexp(y, y, n);
                 for (int i = 0; i < n; i++) s += y[i];
                 float inv = 1.f / s;
                 for (int i = 0; i < n; i++) y[i] *= inv;

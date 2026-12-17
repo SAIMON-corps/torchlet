@@ -7,6 +7,8 @@ __pycache__/
 test9
 test10
 *.pkl
+*.tl
+*.tmp
 *.bin
 build/
 *.egg-info/

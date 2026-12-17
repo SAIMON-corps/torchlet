@@ -5,17 +5,25 @@ namespace mt {
 
 // gelu(x) = x * sigmoid(2u), u = sqrt(2/pi) * (x + 0.044715 x^3)  (identical to the tanh form)
 inline Tensor gelu(const Tensor& a) {
-    const float k = 0.7978845608f;
-    return unary(a,
-        [k](float x) {
-            float e = fast_exp(2.f * k * (x + 0.044715f * x * x * x));
-            return x * (e / (e + 1.f));
+    // s = sigmoid(2u) = 1 / (1 + exp(-2u))
+    auto sig = [](float* s, const float* x, int n) {
+        const float k = 0.7978845608f;
+        for (int i = 0; i < n; i++) s[i] = -2.f * k * (x[i] + 0.044715f * x[i] * x[i] * x[i]);
+        vexp(s, s, n);
+        for (int i = 0; i < n; i++) s[i] = 1.f / (1.f + s[i]);
+    };
+    return exp_unary(a,
+        [sig](const float* x, float* y, int n) {
+            float s[256];
+            sig(s, x, n);
+            for (int i = 0; i < n; i++) y[i] = x[i] * s[i];
         },
-        [k](float x, float) {
-            float x2 = x * x;
-            float e = fast_exp(2.f * k * (x + 0.044715f * x2 * x));
-            float s = e / (e + 1.f);
-            return s + 2.f * x * s * (1.f - s) * k * (1.f + 3.f * 0.044715f * x2);
+        [sig](const float* x, const float* g, float* d, int n) {
+            const float k = 0.7978845608f;
+            float s[256];
+            sig(s, x, n);
+            for (int i = 0; i < n; i++)
+                d[i] += g[i] * (s[i] + 2.f * x[i] * s[i] * (1.f - s[i]) * k * (1.f + 3.f * 0.044715f * x[i] * x[i]));
         });
 }
 

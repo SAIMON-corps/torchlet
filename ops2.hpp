@@ -74,15 +74,61 @@ inline Tensor rmsnorm(const Tensor& x, const Tensor& g, float eps = 1e-6f) {
 
 // ---------- SiLU and SwiGLU:  swiglu(gate, up) = silu(gate) * up ----------
 inline Tensor silu(const Tensor& a) {
-    return unary(a,
-        [](float x) { return x / (1.f + fast_exp(-x)); },
-        [](float x, float) { float s = 1.f / (1.f + fast_exp(-x)); return s * (1.f + x * (1.f - s)); });
+    return exp_unary(a,
+        [](const float* x, float* y, int n) {
+            float s[256];
+            vsigmoid(s, x, n);
+            for (int i = 0; i < n; i++) y[i] = x[i] * s[i];
+        },
+        [](const float* x, const float* g, float* d, int n) {
+            float s[256];
+            vsigmoid(s, x, n);
+            for (int i = 0; i < n; i++) d[i] += g[i] * s[i] * (1.f + x[i] * (1.f - s[i]));
+        });
 }
 inline Tensor swiglu(const Tensor& gate, const Tensor& up) {
-    return binary(gate, up,
-        [](float x, float y) { return x / (1.f + fast_exp(-x)) * y; },
-        [](float x, float y, float g) { float s = 1.f / (1.f + fast_exp(-x)); return g * y * s * (1.f + x * (1.f - s)); },
-        [](float x, float, float g) { return g * x / (1.f + fast_exp(-x)); });
+    if (gate->shape != up->shape) {  // rare broadcasting case
+        return binary(gate, up,
+            [](float x, float y) { return x / (1.f + fast_exp(-x)) * y; },
+            [](float x, float y, float g) { float s = 1.f / (1.f + fast_exp(-x)); return g * y * s * (1.f + x * (1.f - s)); },
+            [](float x, float, float g) { return g * x / (1.f + fast_exp(-x)); });
+    }
+    auto o = out_like_raw(gate->shape, {gate, up});
+    int n = (int)o->numel();
+    {
+        const float* X = gate->data.data();
+        const float* U = up->data.data();
+        float* Y = o->data.data();
+        parallel_for(n, (long)n * EXP_COST, [&](int b, int e) {
+            float sg[256];
+            for (int i0 = b; i0 < e; i0 += 256) {
+                int m = std::min(256, e - i0);
+                vsigmoid(sg, X + i0, m);
+                for (int i = 0; i < m; i++) Y[i0 + i] = X[i0 + i] * sg[i] * U[i0 + i];
+            }
+        }, 256);
+    }
+    if (o->requires_grad) {
+        Impl* op = o.get();
+        o->backward_fn = [gate, up, op, n]() {
+            const float* X = gate->data.data();
+            const float* U = up->data.data();
+            const float* G = op->grad.data();
+            float* dX = gate->requires_grad ? gate->grad.data() : nullptr;
+            float* dU = up->requires_grad ? up->grad.data() : nullptr;
+            parallel_for(n, (long)n * EXP_COST, [&](int b, int e) {
+                float sg[256];
+                for (int i0 = b; i0 < e; i0 += 256) {
+                    int m = std::min(256, e - i0);
+                    const float *x = X + i0, *u = U + i0, *g = G + i0;
+                    vsigmoid(sg, x, m);
+                    if (dX) { float* d = dX + i0; for (int i = 0; i < m; i++) d[i] += g[i] * u[i] * sg[i] * (1.f + x[i] * (1.f - sg[i])); }
+                    if (dU) { float* d = dU + i0; for (int i = 0; i < m; i++) d[i] += g[i] * x[i] * sg[i]; }
+                }
+            }, 256);
+        };
+    }
+    return o;
 }
 
 // ---------- rotary position embedding on (B*T, C) viewed as H heads, pairs (2i, 2i+1) ----------
@@ -164,12 +210,15 @@ inline Tensor cross_entropy_ignore(const Tensor& logits, const std::vector<int>&
     {
         const float* X = logits->data.data();
         float* RS = rowst->data();
-        parallel_for(N, (long)N * C * 4, [&](int r0, int r1) {
+        parallel_for(N, (long)N * C * EXP_COST, [&](int r0, int r1) {
+            std::vector<float> tmp(C);
             for (int r = r0; r < r1; r++) {
                 if (tgt[r] == ignore) { RS[2 * r] = 0.f; RS[2 * r + 1] = 0.f; continue; }
                 const float* x = X + (size_t)r * C;
                 float mx = *std::max_element(x, x + C), s = 0.f;
-                for (int i = 0; i < C; i++) s += fast_exp(x[i] - mx);
+                for (int i = 0; i < C; i++) tmp[i] = x[i] - mx;
+                vexp(tmp.data(), tmp.data(), C);
+                for (int i = 0; i < C; i++) s += tmp[i];
                 RS[2 * r] = mx;
                 RS[2 * r + 1] = 1.f / s;
                 rl[r] = (double)std::log(s) - (double)(x[tgt[r]] - mx);
@@ -185,13 +234,16 @@ inline Tensor cross_entropy_ignore(const Tensor& logits, const std::vector<int>&
             if (!cnt) return;
             float g = op->grad[0] / (float)cnt;
             const float* RS = rowst->data();
-            parallel_for(N, (long)N * C * 4, [&](int r0, int r1) {
+            parallel_for(N, (long)N * C * EXP_COST, [&](int r0, int r1) {
+                std::vector<float> tmp(C);
                 for (int r = r0; r < r1; r++) {
                     if (tgt[r] == ignore) continue;
                     const float* x = logits->data.data() + (size_t)r * C;
                     float* gx = logits->grad.data() + (size_t)r * C;
                     float mx = RS[2 * r], inv = RS[2 * r + 1];
-                    for (int i = 0; i < C; i++) gx[i] += g * fast_exp(x[i] - mx) * inv;
+                    for (int i = 0; i < C; i++) tmp[i] = x[i] - mx;
+                    vexp(tmp.data(), tmp.data(), C);
+                    for (int i = 0; i < C; i++) gx[i] += g * tmp[i] * inv;
                     gx[tgt[r]] -= g;
                 }
             }, 4);

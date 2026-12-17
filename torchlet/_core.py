@@ -33,6 +33,8 @@ _sig("mt_version", _cp)
 _sig("mt_manual_seed", None, C.c_uint)
 _sig("mt_set_num_threads", None, _i)
 _sig("mt_get_num_threads", _i)
+_sig("mt_set_spin_us", None, _i)
+_sig("mt_get_spin_us", _i)
 _sig("mt_hardware_threads", _i)
 _sig("mt_set_gemm_variant", None, _i)
 _sig("mt_get_gemm_variant", _i)
@@ -84,8 +86,37 @@ _sig("mt_kv_new", _vp, _i, _i, _i)
 _sig("mt_kv_free", None, _vp)
 _sig("mt_kv_reset", None, _vp)
 _sig("mt_kv_len", _i, _vp)
+_sig("mt_kv_bytes", C.c_long, _vp)
 _sig("mt_kv_append", _i, _vp, _vp, _vp, _i)
-_sig("mt_attention_cached", _vp, _vp, _vp, _i, _i)
+_sig("mt_attention_cached", _vp, _vp, _vp, _i, _i, _pi, _i)
+_pv = C.POINTER(C.c_void_p)
+_sig("mt_set_grad_enabled", None, _i)
+_sig("mt_get_grad_enabled", _i)
+_sig("mt_cat", _vp, _pv, _i, _i)
+_sig("mt_index_select", _vp, _vp, _i, _pi, _i)
+_sig("mt_topk", _vp, _vp, _i, _i, _i, _pi)
+_sig("mt_argmax", _i, _vp, _i, _pi)
+_sig("mt_rng_state", C.c_long, _cp, C.c_long)
+_sig("mt_rng_set_state", _i, _cp, C.c_long)
+_sig("mt_sample", _i, _vp, _f, _i, _f, C.POINTER(C.c_float), _pi)
+_sig("mt_conv2d", _vp, _vp, _vp, _vp, _i, _i)
+_sig("mt_pool2d", _vp, _vp, _i, _i, _i, _i)
+_sig("mt_batchnorm", _vp, _vp, _vp, _vp, _vp, _vp, _i, _f, _f)
+_sig("mt_opt_state_size", C.c_long, _vp)
+_sig("mt_opt_state_get", None, _vp, _vp)
+_sig("mt_opt_state_set", _i, _vp, _cp, C.c_long)
+_sig("mt_q_create", _vp, _vp, _i, _i, _i)
+_sig("mt_q_free", None, _vp)
+_sig("mt_q_bytes", C.c_long, _vp)
+_sig("mt_q_export", None, _vp, _vp)
+_sig("mt_q_import", _i, _vp, _cp, C.c_long)
+_sig("mt_q_linear", _vp, _vp, _vp)
+_sig("mt_q_embed", _vp, _vp, _pi, _i)
+_sig("mt_q_dense", _vp, _vp)
+_sig("mt_moe_weights", _vp, _vp, _pi, _pi, _i, _i)
+_sig("mt_logsumexp", _vp, _vp)
+_sig("mt_moe_combine", _vp, _pv, _i, _vp, _pi, _i)
+_sig("mt_moe_ffn", _vp, _vp, _vp, _pi, _pv, _i)
 
 
 def _err():
@@ -132,7 +163,12 @@ def manual_seed(s):
     _lib.mt_manual_seed(int(s))
 
 
-def config(threads=None, kernel=None, cache_mb=None, seed=None):
+def set_spin_us(us):
+    """How long idle worker threads poll before sleeping (microseconds). 0 saves battery."""
+    _lib.mt_set_spin_us(int(us))
+
+
+def config(threads=None, kernel=None, cache_mb=None, seed=None, spin_us=None):
     """ml.config(threads=4, cache_mb=8) changes settings; returns the current settings as a dict."""
     if threads is not None:
         set_num_threads(threads)
@@ -142,13 +178,15 @@ def config(threads=None, kernel=None, cache_mb=None, seed=None):
         set_cache_mb(cache_mb)
     if seed is not None:
         manual_seed(seed)
+    if spin_us is not None:
+        set_spin_us(spin_us)
     return info()
 
 
 def info():
     return {"version": _lib.mt_version().decode(), "threads": get_num_threads(),
             "cpu_threads": _lib.mt_hardware_threads(), "kernel": get_gemm_kernel(),
-            "cache_bytes": _lib.mt_cache_bytes()}
+            "cache_bytes": _lib.mt_cache_bytes(), "spin_us": _lib.mt_get_spin_us()}
 
 
 def _env_setup():
@@ -283,8 +321,224 @@ class Tensor:
     def mean(self, dim=None, keepdim=False):
         return self._reduce(_lib.mt_mean, _lib.mt_mean_dim, dim, keepdim)
 
+    # ---- shape, indexing, search ----
+    @property
+    def ndim(self):
+        return _lib.mt_ndim(self._h)
+
+    def __bool__(self):
+        return True
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __getitem__(self, key):
+        """x[i], x[a:b:c], x[..., -1], x[:, None], x[[0, 2]]  (results are copies; gradients flow back)."""
+        key = key if isinstance(key, tuple) else (key,)
+        shape = self.shape
+        used = sum(1 for k in key if k is not None and k is not Ellipsis)
+        if used > len(shape) or sum(1 for k in key if k is Ellipsis) > 1:
+            raise IndexError("too many indices")
+        full_key = []
+        for k in key:
+            if k is Ellipsis:
+                full_key += [slice(None)] * (len(shape) - used)
+            else:
+                full_key.append(k)
+        full_key += [slice(None)] * (len(shape) - sum(1 for k in full_key if k is not None))
+        out, d, new_shape = self, 0, []
+        for k in full_key:
+            if k is None:
+                new_shape.append(1)
+                continue
+            n = shape[d]
+            if isinstance(k, slice):
+                ids = range(n)[k]
+                if k != slice(None):
+                    out = out.index_select(d, ids)
+                new_shape.append(len(ids))
+            elif isinstance(k, (list, tuple)):
+                out = out.index_select(d, [range(n)[i] for i in k])
+                new_shape.append(len(k))
+            else:
+                out = out.index_select(d, [range(n)[int(k)]])
+            d += 1
+        new_shape = new_shape or [1]
+        if tuple(new_shape) != out.shape or out is self:
+            out = out.reshape(new_shape)
+        return out
+
+    def index_select(self, dim, ids):
+        arr, n = _ints(ids)
+        return Tensor(_lib.mt_index_select(self._h, dim, arr, n))
+
+    def split(self, size, dim=0):
+        """size: an int (chunks of that length) or a list of lengths. Returns a list of tensors."""
+        n = self.shape[dim]
+        if isinstance(size, int):
+            if size < 1:
+                raise ValueError("split size must be positive")
+            sizes = [min(size, n - i) for i in range(0, n, size)]
+        else:
+            sizes = list(size)
+            if sum(sizes) != n:
+                raise ValueError("split sizes must add up to %d" % n)
+        out, start = [], 0
+        for s in sizes:
+            out.append(self.index_select(dim, range(start, start + s)))
+            start += s
+        return out
+
+    def chunk(self, chunks, dim=0):
+        return self.split(max(1, -(-self.shape[dim] // chunks)), dim)
+
+    def topk(self, k, dim=-1, largest=True):
+        """Returns (values, indices). values is a Tensor; indices is a nested list of ints."""
+        shape = list(self.shape)
+        out_shape = list(shape)
+        out_shape[dim] = k
+        total = 1
+        for s in out_shape:
+            total *= max(s, 0)
+        idx = (C.c_int * max(total, 1))()
+        h = _lib.mt_topk(self._h, k, dim, int(largest), idx)
+        v = Tensor(h)
+        return v, _nest(idx[:total], v.shape)
+
+    def argmax(self, dim=None):
+        """dim=None: index into the flattened tensor (int). Otherwise a nested list with dim removed."""
+        x = self if dim is not None else self.reshape(self.numel())
+        d = 0 if dim is None else dim
+        shape = list(x.shape)
+        del shape[d]
+        total = 1
+        for s in shape:
+            total *= s
+        out = (C.c_int * max(total, 1))()
+        if _lib.mt_argmax(x._h, d, out) != 0:
+            raise _err()
+        return _nest(out[:total], shape) if shape else out[0]
+
+    def flatten(self, start_dim=0):
+        s = list(self.shape)
+        keep = s[:start_dim]
+        rest = 1
+        for v in s[start_dim:]:
+            rest *= v
+        return self.reshape(keep + [rest])
+
+    def unsqueeze(self, dim):
+        s = list(self.shape)
+        s.insert(dim if dim >= 0 else len(s) + 1 + dim, 1)
+        return self.reshape(s)
+
+    def squeeze(self, dim=None):
+        s = list(self.shape)
+        if dim is None:
+            s = [v for v in s if v != 1]
+        elif s[dim] == 1:
+            del s[dim]
+        return self.reshape(s or [1])
+
     def __repr__(self):
         return "tensor(%s%s)" % (self.tolist(), ", requires_grad=True" if self.requires_grad else "")
+
+
+def _nest(flat, shape):
+    flat = list(flat)
+    for d in reversed(tuple(shape)[1:]):
+        flat = [flat[i:i + d] for i in range(0, len(flat), d)]
+    return flat
+
+
+class no_grad:
+    """with ml.no_grad(): ...   or   @ml.no_grad()  -  no graph is recorded, which saves memory."""
+
+    def __enter__(self):
+        self._old = _lib.mt_get_grad_enabled()
+        _lib.mt_set_grad_enabled(0)
+        return self
+
+    def __exit__(self, *exc):
+        _lib.mt_set_grad_enabled(self._old)
+        return False
+
+    def __call__(self, fn):
+        def wrapped(*a, **kw):
+            with no_grad():
+                return fn(*a, **kw)
+        wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+        return wrapped
+
+
+def is_grad_enabled():
+    return bool(_lib.mt_get_grad_enabled())
+
+
+def cat(tensors, dim=0):
+    ts = list(tensors)
+    arr = (_vp * max(len(ts), 1))(*[t._h for t in ts])
+    return Tensor(_lib.mt_cat(arr, len(ts), dim))
+
+
+def stack(tensors, dim=0):
+    ts = list(tensors)
+    if not ts:
+        raise ValueError("stack: empty list")
+    if any(t.shape != ts[0].shape for t in ts):
+        raise ValueError("stack: all tensors need the same shape")
+    return cat([t.unsqueeze(dim) for t in ts], dim)
+
+
+def split(x, size, dim=0): return x.split(size, dim)
+def chunk(x, chunks, dim=0): return x.chunk(chunks, dim)
+def topk(x, k, dim=-1, largest=True): return x.topk(k, dim, largest)
+def argmax(x, dim=None): return x.argmax(dim)
+
+
+def get_rng_state():
+    """The C++ random generator state (weights init, dropout, router noise) as bytes."""
+    n = _lib.mt_rng_state(None, 0)
+    buf = C.create_string_buffer(n)
+    _lib.mt_rng_state(buf, n)
+    return buf.raw[:n]
+
+
+def set_rng_state(state):
+    if _lib.mt_rng_set_state(state, len(state)) != 0:
+        raise _err()
+
+
+def sample_rows(logits, temperature, top_k, top_p, us):
+    """Picks one token per row of a (B, V) logits tensor in C++ (greedy when temperature <= 0).
+    us: one uniform(0,1) number per row."""
+    B = logits.shape[0]
+    u = (C.c_float * B)(*us)
+    out = (C.c_int * B)()
+    if _lib.mt_sample(logits._h, float(temperature or 0.0), int(top_k or 0), float(top_p or 0.0), u, out) != 0:
+        raise _err()
+    return list(out)
+
+
+def conv2d(x, w, b, stride=1, padding=0):
+    """x (B,Cin,H,W), w (Cout,Cin,KH,KW), b (Cout) -> (B,Cout,Ho,Wo)."""
+    return Tensor(_lib.mt_conv2d(x._h, w._h, b._h, stride, padding))
+
+
+def max_pool2d(x, k, stride=None, padding=0):
+    return Tensor(_lib.mt_pool2d(x._h, k, stride or k, padding, 1))
+
+
+def avg_pool2d(x, k, stride=None, padding=0):
+    return Tensor(_lib.mt_pool2d(x._h, k, stride or k, padding, 0))
+
+
+def batch_norm(x, g, b, running_mean, running_var, training=True, momentum=0.1, eps=1e-5):
+    return Tensor(_lib.mt_batchnorm(x._h, g._h, b._h, running_mean._h, running_var._h, int(training), momentum, eps))
 
 
 def _w(x):
@@ -418,12 +672,17 @@ class KVCache:
     def reset(self):
         _lib.mt_kv_reset(self._h)
 
+    def nbytes(self):
+        """Memory held right now (grows with the text, not with max_len)."""
+        return _lib.mt_kv_bytes(self._h)
+
     def append(self, k, v, n):
         if _lib.mt_kv_append(self._h, k._h, v._h, n) != 0:
             raise _err()
 
-    def attend(self, q, H, n):
-        return Tensor(_lib.mt_attention_cached(q._h, self._h, H, n))
+    def attend(self, q, H, n, starts=None):
+        arr, ns = _ints(starts or [])
+        return Tensor(_lib.mt_attention_cached(q._h, self._h, H, n, arr, ns))
 
 
 def clip_grad_norm(params, max_norm):

@@ -10,12 +10,12 @@ mkdir -p dist/torchlet
 cp torchlet/*.py dist/torchlet/
 cp libtorchlet.so dist/torchlet/
 cp libtorchlet.so dist/
-tar czf torchlet-0.6-armv8l.tar.gz -C dist torchlet
+tar czf torchlet-0.7-armv8l.tar.gz -C dist torchlet
 if [ "$1" = "strip" ]; then
-  rm -f test9.cpp test10.cpp test_py.py bench.py
+  rm -f test9.cpp test10.cpp test_py.py test_v07.py test_moe.py test_ops.py test_nn2.py test_grow.py bench.py
 fi
 echo "---- kept files ----"
 ls
 echo "---- dist ----"
 ls -la dist dist/torchlet
-echo "package: torchlet-0.6-armv8l.tar.gz"
+echo "package: torchlet-0.7-armv8l.tar.gz"

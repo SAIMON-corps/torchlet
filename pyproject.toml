@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torchlet"
-version = "0.6.0"
+version = "0.7.0"
 description = "Small PyTorch-style deep learning library with a C++ core, built on a phone"
 readme = "README.md"
 requires-python = ">=3.8"
